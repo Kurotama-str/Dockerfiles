@@ -1,0 +1,87 @@
+name: Rebuild on base image update
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'jellyfin/Dockerfile'
+      - '.github/workflows/docker-image.yml'
+
+permissions:
+  contents: write
+
+env:
+  IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/jellyfin
+  CONTEXT: jellyfin
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+      digest: ${{ steps.check.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Compare base image digest
+        id: check
+        run: |
+          BASE=$(awk 'toupper($1)=="FROM"{for(i=2;i<=NF;i++) if($i !~ /^--/){print $i; exit}}' "$CONTEXT/Dockerfile")
+          NEW=$(docker buildx imagetools inspect "$BASE" --format '{{.Manifest.Digest}}')
+          OLD=$(cat "$CONTEXT/.base-digest" 2>/dev/null || true)
+          echo "Base image: $BASE"
+          echo "Current digest: $NEW"
+          echo "Recorded digest: ${OLD:-none}"
+          if [ "$NEW" != "$OLD" ] || [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "digest=$NEW" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Choose tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=manual" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ env.CONTEXT }}
+          push: true
+          pull: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.tag.outputs.tag }}
+            ${{ env.IMAGE }}:${{ github.sha }}
+
+      - name: Record base digest
+        run: |
+          echo "${{ needs.check.outputs.digest }}" > "$CONTEXT/.base-digest"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$CONTEXT/.base-digest"
+          git diff --cached --quiet || git commit -m "Record base digest [skip ci]"
+          git push
